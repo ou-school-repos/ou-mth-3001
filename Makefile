@@ -17,6 +17,12 @@ archive:
 	bash etc/archive.sh "${loc}"
 
 
+.PHONY: pdftext
+pdftext:
+	# usage: loc=. make pdftext
+	bash etc/convert-pdfs.sh "${loc}"
+
+
 .PHONY: unarchive
 unarchive:
 	# usage: loc=<path> make archive
