@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
-"""Download MAA Putnam winner announcements and collect per-problem score counts.
+"""Collect Putnam per-problem score counts from HTML statistics pages.
 
-The MAA publishes score distributions as tables in annual announcement PDFs.
-This script discovers those PDFs from the MAA archive, downloads them, and
-extracts tables whose columns are A1--A6 and B1--B6. Since PDF table layouts
-can change, inspect the resulting CSV and the downloaded PDFs for each year.
-
-Requires: pip install pdfplumber
+This uses Kiran Kedlaya's HTML transcription archive, not PDFs or third-party
+Python packages. Inspect the source page if a year cannot be parsed.
 """
 
 from __future__ import annotations
@@ -18,19 +14,18 @@ import sys
 import urllib.error
 import urllib.request
 from html.parser import HTMLParser
-from importlib import import_module
 from pathlib import Path
-from typing import Any, cast
 from urllib.parse import urljoin
 
-ARCHIVE_URL = "https://maa.org/maa-putnam-archive/"
+ARCHIVE_URL = "https://kskedlaya.org/putnam-archive/"
 USER_AGENT = "PutnamStatsCollector/1.0 (personal research; contact: local use)"
 PROBLEM_NAMES = [f"{part}{n}" for part in ("A", "B") for n in range(1, 7)]
-CSV_FIELDS = ["year", "problem", "score", "count", "source_url", "pdf_page"]
+CSV_FIELDS = ["year", "problem", "score", "count", "source_url"]
+REQUEST_TIMEOUT = 10
 
 
-class PDFLinkParser(HTMLParser):
-    """Collect PDF links from the archive page."""
+class StatisticsLinkParser(HTMLParser):
+    """Collect HTML score-statistics links from the archive index."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -40,62 +35,87 @@ class PDFLinkParser(HTMLParser):
         if tag.lower() != "a":
             return
         href = dict(attrs).get("href")
-        if href and href.lower().split("?")[0].endswith(".pdf"):
+        if href and re.search(r"putnam\d{4}stats\.html(?:$|[?#])", href.lower()):
             self.links.append(href)
+
+
+class TableParser(HTMLParser):
+    """Extract rows and cells from HTML tables."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tables: list[list[list[str]]] = []
+        self._table: list[list[str]] | None = None
+        self._row: list[str] | None = None
+        self._cell: list[str] | None = None
+        self._in_pre = False
+        self._pre_lines: list[str] = []
+        self.pre_blocks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "pre":
+            self._in_pre = True
+            self._pre_lines = []
+        elif tag == "table" and self._table is None:
+            self._table = []
+        elif tag == "tr" and self._table is not None:
+            self._row = []
+        elif tag in {"td", "th"} and self._row is not None:
+            self._cell = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_pre:
+            self._pre_lines.append(data)
+        if self._cell is not None:
+            self._cell.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "pre" and self._in_pre:
+            self.pre_blocks.append("".join(self._pre_lines))
+            self._in_pre = False
+        elif tag in {"td", "th"} and self._cell is not None and self._row is not None:
+            self._row.append(re.sub(r"\s+", " ", "".join(self._cell)).strip())
+            self._cell = None
+        elif tag == "tr" and self._row is not None and self._table is not None:
+            self._table.append(self._row)
+            self._row = None
+        elif tag == "table" and self._table is not None:
+            self.tables.append(self._table)
+            self._table = None
 
 
 def get_text(url: str) -> str:
     """Fetch a URL and decode the response as text."""
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=30) as response:
+    with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
         return response.read().decode("utf-8", errors="replace")
 
 
-def announcement_links() -> list[tuple[int, str]]:
-    """Return (year, URL) pairs for announcement PDFs on the MAA archive."""
-    parser = PDFLinkParser()
+def statistics_links() -> list[tuple[int, str]]:
+    """Return available per-year HTML statistics pages from the archive index."""
+    parser = StatisticsLinkParser()
     parser.feed(get_text(ARCHIVE_URL))
     results: dict[int, str] = {}
     for href in parser.links:
         url = urljoin(ARCHIVE_URL, href)
-        name = url.rsplit("/", 1)[-1].lower()
-        # The archive links annual announcement PDFs; exclude problems/solutions.
-        if "announcement" not in name and "winners" not in name:
-            continue
-        years = re.findall(r"(?:19|20)\d{2}", name)
-        if years:
-            results[int(years[-1])] = url
+        match = re.search(r"putnam((?:19|20)\d{2})stats\.html", url.lower())
+        if match:
+            results[int(match.group(1))] = url
     return sorted(results.items())
 
 
-def download(url: str, destination: Path) -> None:
-    """Download a PDF to destination, rejecting non-PDF responses."""
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=60) as response:
-        data = response.read()
-    if not data.startswith(b"%PDF"):
-        raise ValueError(f"MAA response was not a PDF: {url}")
-    destination.write_bytes(data)
-
-
-def clean_cell(value: object) -> str:
-    """Normalize whitespace from a PDF table cell."""
-    return re.sub(r"\s+", " ", str(value or "")).strip()
-
-
-def parse_table(
-    table: list[list[str | None]], year: int, url: str, page_number: int
-) -> list[dict[str, object]]:
+def parse_table(table: list[list[str]], year: int, url: str) -> list[dict[str, object]]:
     """Convert a recognized A1--B6 score table into long-form CSV records."""
+
+    def normalize_problem(cell: str) -> str:
+        return re.sub(r"[^A-Z0-9]", "", cell.upper())
+
     header_index = next(
         (
             index
             for index, row in enumerate(table)
-            if row
-            and "score" in clean_cell(row[0]).lower()
-            and all(
-                problem in [clean_cell(cell).upper() for cell in row]
+            if all(
+                problem in [normalize_problem(cell) for cell in row]
                 for problem in PROBLEM_NAMES
             )
         ),
@@ -104,50 +124,76 @@ def parse_table(
     if header_index is None:
         return []
 
-    header = [clean_cell(cell).upper() for cell in table[header_index]]
+    header = [normalize_problem(cell) for cell in table[header_index]]
     positions = {problem: header.index(problem) for problem in PROBLEM_NAMES}
     records: list[dict[str, object]] = []
-    _next_header_idx = header_index + 1
-    for row in table[_next_header_idx:]:
+    _next_header_index = header_index + 1
+    for row in table[_next_header_index:]:
         if not row:
             continue
-        score_match = re.search(r"-?\d+", clean_cell(row[0]))
-        if not score_match:
+        score = row[0].strip().upper()
+        if not re.fullmatch(r"-?\d+|NA|BLANK", score):
             continue
-        score = int(score_match.group())
         for problem, column in positions.items():
             if column < len(row):
-                count_match = re.search(r"\d+", clean_cell(row[column]))
+                count_match = re.fullmatch(r"\d+", row[column].strip())
                 if count_match:
                     records.append(
                         {
                             "year": year,
                             "problem": problem,
-                            "score": score,
+                            "score": (
+                                score.lower()
+                                if score in {"NA", "BLANK"}
+                                else int(score)
+                            ),
                             "count": int(count_match.group()),
                             "source_url": url,
-                            "pdf_page": page_number,
                         }
                     )
     return records
 
 
-def parse_distribution(pdf_path: Path, year: int, url: str) -> list[dict[str, object]]:
-    """Extract score-frequency tables for the twelve Putnam problems."""
-    try:
-        # Load lazily because pdfplumber is an optional runtime dependency.
-        # pylint: disable=import-outside-toplevel
-        pdfplumber = cast(Any, import_module("pdfplumber"))
-    except ImportError as exc:
-        raise RuntimeError(
-            "PDF extraction needs pdfplumber; install with: pip install pdfplumber"
-        ) from exc
-
+def parse_preformatted(text: str, year: int, url: str) -> list[dict[str, object]]:
+    """Parse old text-form distributions with one problem per row."""
     records: list[dict[str, object]] = []
-    with pdfplumber.open(pdf_path) as pdf:
-        for page_number, page in enumerate(pdf.pages, start=1):
-            for table in page.extract_tables() or []:
-                records.extend(parse_table(table, year, url, page_number))
+    for block in text.split("\n\n"):
+        lines = [line.split() for line in block.splitlines() if line.split()]
+        header = next(
+            (line for line in lines if line and line[0].lower() == "problem"), None
+        )
+        if not header:
+            continue
+        score_labels = header[1:]
+        for line in lines:
+            if not line or not re.fullmatch(r"[AB]-?\d", line[0], re.IGNORECASE):
+                continue
+            problem = re.sub(r"[^A-Z0-9]", "", line[0].upper())
+            for score, count_text in zip(score_labels, line[1:]):
+                if score.lower() == "problem" or not re.fullmatch(r"\d+", count_text):
+                    continue
+                if re.fullmatch(r"\d+", score) or score.lower() in {"blank", "na"}:
+                    records.append(
+                        {
+                            "year": year,
+                            "problem": problem,
+                            "score": int(score) if score.isdigit() else score.lower(),
+                            "count": int(count_text),
+                            "source_url": url,
+                        }
+                    )
+    return records
+
+
+def parse_distribution(page_text: str, year: int, url: str) -> list[dict[str, object]]:
+    """Parse per-problem score-frequency tables from a statistics HTML page."""
+    parser = TableParser()
+    parser.feed(page_text)
+    records: list[dict[str, object]] = []
+    for table in parser.tables:
+        records.extend(parse_table(table, year, url))
+    for block in parser.pre_blocks:
+        records.extend(parse_preformatted(block, year, url))
     return records
 
 
@@ -185,25 +231,60 @@ def merge_csv(output_csv: Path, new_records: list[dict[str, object]]) -> int:
 
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     with output_csv.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS)
+        writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS, lineterminator="\n")
         writer.writeheader()
         writer.writerows(
             sorted(
                 accumulated.values(),
-                key=lambda row: (row["year"], row["problem"], int(row["score"])),
+                key=lambda row: (
+                    row["year"],
+                    row["problem"],
+                    (
+                        (0, int(row["score"]))
+                        if row["score"].isdigit()
+                        else (1, row["score"])
+                    ),
+                ),
             )
         )
     return len(accumulated)
 
 
+def collect_entries(
+    entries: list[tuple[int, str]],
+) -> tuple[list[dict[str, object]], bool]:
+    """Fetch and parse available pages; return records and interruption status."""
+    all_records: list[dict[str, object]] = []
+    try:
+        for year, url in entries:
+            try:
+                records = parse_distribution(get_text(url), year, url)
+                if not records:
+                    print(
+                        f"{year}: no matching A1--B6 distribution table found at {url}",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(f"{year}: extracted {len(records)} problem-score rows")
+                all_records.extend(records)
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                print(f"{year}: skipped ({exc})", file=sys.stderr)
+    except KeyboardInterrupt:
+        print("Interrupted; keeping rows collected so far.", file=sys.stderr)
+        return all_records, True
+    return all_records, False
+
+
 def main() -> int:
-    """Download available MAA PDFs and update the long-form CSV."""
+    """Collect available HTML statistics and update the long-form CSV."""
     args = parse_args()
     output_csv = args.csv or args.data_dir / "problem_score_distributions.csv"
     try:
-        entries = announcement_links()
+        entries = statistics_links()
     except (urllib.error.URLError, TimeoutError) as exc:
-        print(f"Could not load MAA archive {ARCHIVE_URL}: {exc}", file=sys.stderr)
+        print(
+            f"Could not load statistics archive {ARCHIVE_URL}: {exc}", file=sys.stderr
+        )
         return 1
     entries = [
         (year, url)
@@ -212,37 +293,21 @@ def main() -> int:
         and (args.end_year is None or year <= args.end_year)
     ]
     if not entries:
-        print("No announcement PDFs matched the selected years.", file=sys.stderr)
+        print("No HTML statistics pages matched the selected years.", file=sys.stderr)
         return 1
 
-    all_records: list[dict[str, object]] = []
-    for year, url in entries:
-        pdf_path = args.data_dir / "pdfs" / f"putnam_{year}_announcement.pdf"
-        try:
-            if not pdf_path.exists():
-                download(url, pdf_path)
-            records = parse_distribution(pdf_path, year, url)
-            if not records:
-                print(
-                    f"{year}: no matching A1--B6 distribution table found;"
-                    f"check {pdf_path}",
-                    file=sys.stderr,
-                )
-            else:
-                print(f"{year}: extracted {len(records)} problem-score rows")
-            all_records.extend(records)
-        except (
-            urllib.error.URLError,
-            TimeoutError,
-            OSError,
-            ValueError,
-            RuntimeError,
-        ) as exc:
-            print(f"{year}: skipped ({exc})", file=sys.stderr)
+    all_records, interrupted = collect_entries(entries)
+
+    if not all_records:
+        print(
+            "No score-distribution rows were extracted; CSV was not changed.",
+            file=sys.stderr,
+        )
+        return 1
 
     row_count = merge_csv(output_csv, all_records)
     print(f"Wrote {row_count} accumulated rows to {output_csv}")
-    return 0
+    return 130 if interrupted else 0
 
 
 if __name__ == "__main__":
